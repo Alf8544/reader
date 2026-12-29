@@ -1,0 +1,9 @@
+{
+  "appId": "com.alf8544.pocketreader",
+  "appName": "Pocket Reader",
+  "webDir": "www",
+  "android": {
+    "adjustMarginsForEdgeToEdge": "force",
+    "backgroundColor": "#fbfaf7"
+  }
+}

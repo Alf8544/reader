@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Pocket Reader</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<style>/*READER_CSS*/</style>
+</head>
+<body data-theme="light" class="ui-off">
+
+<!-- LIBRARY -->
+<section id="library">
+  <div class="lib-head">
+    <h1>Library</h1>
+    <div style="display:flex;gap:8px;align-items:center">
+      <button class="ghost-btn" id="allHlBtn">Highlights</button>
+      <label class="add-btn" id="addBtn">＋ Add PDF<input type="file" id="fileIn" class="pick" accept="application/pdf,.pdf"></label>
+    </div>
+  </div>
+  <div class="books" id="books"></div>
+  <div class="empty hidden" id="empty">
+    <div class="big">No books yet</div>
+    Tap <b>Add PDF</b> and pick a book from your phone.<br>The text is reflowed to fit your screen, and your place is saved as you read.
+  </div>
+  <div class="sync-note" id="syncNote">Your place is saved on this device.</div>
+</section>
+
+<!-- READER -->
+<section id="reader" class="hidden">
+  <div class="strip" id="topStrip"><span id="chapLabel"></span></div>
+  <div id="stage">
+    <div id="textPage"><div id="flow"></div></div>
+    <div id="pdfPage" class="hidden"><canvas id="pdfCanvas"></canvas></div>
+  </div>
+  <div class="strip" id="botStrip"><span id="leftLabel"></span><span id="pctLabel"></span></div>
+
+  <div class="bar" id="topBar">
+    <button class="ib" id="backBtn" aria-label="Library">‹ Library</button>
+    <div class="ttl" id="bookTitle"></div>
+    <button class="ib" id="hlBtn" aria-label="Highlights"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4l5 5-9.5 9.5H6v-4.5z"/><path d="M4 21h16"/></svg></button>
+    <button class="ib" id="tocBtn" aria-label="Contents">☰</button>
+    <button class="ib" id="setBtn" aria-label="Display settings" style="font-family:Literata,serif;font-size:17px">Aa</button>
+  </div>
+  <div class="bar" id="botBar">
+    <div class="row"><span id="barLeft"></span><span id="barRight"></span></div>
+    <input type="range" id="slider" min="0" max="1000" value="0" aria-label="Position in book">
+  </div>
+</section>
+
+<div id="scrim" class="hidden"></div>
+
+<div class="sheet hidden" id="setSheet">
+  <div class="grab"></div>
+  <div class="set-row"><label>Text size</label><div class="seg" id="fsSeg"><button data-fs="16" style="font-size:13px">Small</button><button data-fs="19" style="font-size:15px">Medium</button><button data-fs="23" style="font-size:18px">Large</button></div></div>
+  <div class="set-row"><label>Fine-tune</label><div class="seg"><button data-act="fs-">A−</button><button data-act="fs+" style="font-size:18px">A+</button></div></div>
+  <div class="set-row"><label>Font</label><div class="seg" data-key="font"><button data-v="literata" style="font-family:Literata,serif">Literata</button><button data-v="georgia" style="font-family:Georgia,serif">Georgia</button><button data-v="sans">Sans</button></div></div>
+  <div class="set-row"><label>Spacing</label><div class="seg" data-key="lh"><button data-v="1.4">Tight</button><button data-v="1.6">Normal</button><button data-v="1.85">Loose</button></div></div>
+  <div class="set-row"><label>Margins</label><div class="seg" data-key="margin"><button data-v="14">S</button><button data-v="24">M</button><button data-v="38">L</button></div></div>
+  <div class="set-row"><label>Theme</label><div class="seg" data-key="theme"><button class="sw" data-v="light" style="background:#fbfaf7" aria-label="Light"></button><button class="sw" data-v="sepia" style="background:#f3ead7" aria-label="Sepia"></button><button class="sw" data-v="dark" style="background:#131313" aria-label="Dark"></button></div></div>
+  <div class="set-row"><label>View</label><div class="seg" data-key="mode"><button data-v="text">Reflowed text</button><button data-v="page">Original pages</button></div></div>
+</div>
+
+<div class="sheet hidden" id="tocSheet">
+  <div class="grab"></div>
+  <h3>Contents</h3>
+  <div class="toc" id="tocList"></div>
+</div>
+
+<div class="sheet hidden" id="dlgSheet">
+  <div class="grab"></div>
+  <h3 id="dlgTitle"></h3>
+  <p class="msg" id="dlgMsg"></p>
+  <div id="dlgBtns"></div>
+</div>
+
+<section id="hlView" class="hidden">
+  <div class="hl-head"><button class="ib" id="hlBack">‹ Back</button><h2 id="hlTitle">Highlights</h2><button class="ib" id="hlCopyAll">Copy all</button></div>
+  <div class="hl-body" id="hlBody"></div>
+</section>
+<div id="selBar" class="hidden"></div>
+<div id="lightbox" class="hidden"><img id="lbImg" alt=""><button id="lbClose" aria-label="Close">✕</button><div id="lbHint">Tap the image to zoom</div></div>
+<div id="busy" class="hidden"><div class="spin"></div><div id="busyText">Loading…</div></div>
+<div id="toast" class="hidden"></div>
+
+<script>/*READER_JS*/</script>
+</body>
+</html>
