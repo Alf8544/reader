@@ -1,0 +1,82 @@
+name: Build Android app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install
+        run: npm install --no-audit --no-fund
+
+      - name: Build the reader page
+        run: npm run build:web
+
+      - name: Create the Android project
+        run: npx cap add android
+
+      - name: App icon and splash screen
+        continue-on-error: true
+        run: |
+          npm run icons
+          npx capacitor-assets generate --android
+
+      - name: Copy the reader into the Android project
+        run: npx cap sync android
+
+      - name: Version number (so each build installs over the last one)
+        run: |
+          sed -i "s/versionCode 1$/versionCode ${{ github.run_number }}/" android/app/build.gradle
+          sed -i "s/versionName \"1.0\"/versionName \"1.${{ github.run_number }}\"/" android/app/build.gradle
+          grep -n "versionCode\|versionName" android/app/build.gradle
+
+      - name: Signing key (the same every build, so updates install without uninstalling)
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::The ANDROID_KEYSTORE secret is missing. Add it under Settings → Secrets and variables → Actions (see README), then run this build again."
+            exit 1
+          fi
+          mkdir -p ~/.android
+          echo "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+
+      - name: Build APK
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Collect APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk PocketReader.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PocketReader
+          path: PocketReader.apk
+
+      - name: Publish as a release (download link for the phone)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.${{ github.run_number }}
+          name: Pocket Reader 1.${{ github.run_number }}
+          body: |
+            Open this page on your Android phone and tap **PocketReader.apk** to download and install it.
+            Direct link to the newest version: https://github.com/${{ github.repository }}/releases/latest/download/PocketReader.apk
+          files: PocketReader.apk
+          make_latest: true
