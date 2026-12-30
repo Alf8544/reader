@@ -68,13 +68,20 @@ async function openBook(id, bufIn) {
         await iput('cache', id, parsed);
         if (m.pendText) { const r = locateIn(parsed, m.pendText, m.pendPg); if (r != null) startPara = r; delete m.pendText; delete m.pendPg; }
       } else {
-        // prepare only the pages around where you are, open there, and do the rest in the background
-        const list = []; for (let n = Math.max(1, target - 1); n <= Math.min(NP, target - 1 + PREVIEW_PAGES); n++) list.push(n);
-        parsed = await parsePdf(pdf, id, () => {}, async (k, blob) => { state.imgUrls[k] = URL.createObjectURL(blob); }, list);
+        // read the pages from where you are onwards (then the earlier ones), open as soon as the first few are ready,
+        // and let the readable part grow while the rest is prepared in the background
+        const ex = newExtraction(pdf), order = [], from = Math.max(1, target - 1);
+        for (let n = from; n <= NP; n++) order.push(n);
+        for (let n = 1; n < from; n++) order.push(n);
+        const urls = state.imgUrls;
+        const saver = async (k, blob) => { urls[k] = URL.createObjectURL(blob); await iput('cache', id + ':img:' + k, blob); };
+        const first = Math.min(order.length, PREVIEW_PAGES);
+        for (let i = 0; i < first; i++) await extractPage(ex, order[i], saver);
+        parsed = await assemble(ex, forwardReady(ex, order));
         state.preview = true;
         const r = m.pendText ? locateIn(parsed, m.pendText, m.pendPg) : null;
         startPara = r != null ? r : firstParaIn(parsed.paras, target);
-        startFullParse(id, pdf);
+        startFullParse(id, pdf, ex, order, first, saver, urls);
       }
     }
     state.book = m; state.pdf = pdf; setParsed(parsed);
@@ -97,28 +104,86 @@ async function openBook(id, bufIn) {
   }
 }
 function firstParaIn(P, pg) { let lo = 0, hi = P.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (P[mid].pg < pg) lo = mid + 1; else hi = mid; } return Math.min(lo, Math.max(0, P.length - 1)); }
-function startFullParse(id, pdf) {
-  const urls = {};
-  const job = bgJob = { id, pdf, pct: 0 };
+// the pages read so far, from where you started reading onwards without gaps
+function forwardReady(ex, order) {
+  const list = [];
+  for (const n of order) { if (!ex.pages[n] || (list.length && n < list[list.length - 1])) break; list.push(n); }
+  return list;
+}
+function startFullParse(id, pdf, ex, order, startIdx, saver, urls) {
+  const job = bgJob = { id, pdf, pct: Math.round(ex.done / order.length * 100), ex, order };
   job.promise = (async () => {
     try {
-      const full = await parsePdf(pdf, id, (n, N) => {
-        job.pct = Math.round(n / N * 100);
+      for (let i = startIdx; i < order.length; i++) {
+        await extractPage(ex, order[i], saver);
+        job.pct = Math.round(ex.done / order.length * 100);
         if (job.watch) busy(true, 'Finishing… ' + job.pct + '%');
         if (state.book && state.book.id === id && state.preview) updateLabels();
-      }, async (k, blob) => { urls[k] = URL.createObjectURL(blob); await iput('cache', id + ':img:' + k, blob); });
+        await new Promise(r => setTimeout(r, 0));
+      }
+      const full = await assemble(ex, order.slice().sort((x, y) => x - y));
       await iput('cache', id, full);
       if (state.book && state.book.id === id && state.preview) swapInFull(full, urls);
-      else Object.values(urls).forEach(u => { try { URL.revokeObjectURL(u); } catch (e) {} });
+      else if (state.imgUrls !== urls) Object.values(urls).forEach(u => { try { URL.revokeObjectURL(u); } catch (e) {} });
     } catch (e) { console.error(e); }
     finally { if (bgJob === job) bgJob = null; if (state.pdf !== pdf) { try { pdf.destroy(); } catch (e) {} } }
   })();
+}
+function pageAtOffset(el, off) {
+  const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT); let n, pos = 0;
+  while ((n = w.nextNode())) {
+    const L = n.nodeValue.length;
+    if (pos + L > off) {
+      const r = document.createRange(); r.setStart(n, off - pos); r.setEnd(n, Math.min(L, off - pos + 1));
+      const rc = r.getClientRects()[0]; if (!rc) break;
+      return Math.max(0, Math.floor((rc.left - flow.getBoundingClientRect().left + 2) / state.W));
+    }
+    pos += L;
+  }
+  return pageOf(el);
+}
+// at the end of the readable part: add every page prepared since, keeping your place
+let extending = false;
+async function extendPreview() {
+  const job = bgJob;
+  if (extending || !job || !state.preview || !state.book || job.id !== state.book.id) return false;
+  const list = forwardReady(job.ex, job.order), P = state.parsed.paras;
+  const curMax = P.length ? P[P.length - 1].pg : 0;
+  if (!list.length || list[list.length - 1] <= curMax) return false;
+  extending = true;
+  try {
+    // you've read everything up to the end of the old part: continue right after its last paragraph
+    const last = P[P.length - 1], lastText = last && last.s ? last.s.slice(0, 80) : null, lastLen = last && last.s ? last.s.length : 0, lastPg = last ? last.pg : 1;
+    const interim = await assemble(job.ex, list);
+    if (!state.preview || !state.book || job.id !== state.book.id) return false;
+    setParsed(interim);
+    const r = lastText ? locateIn(interim, lastText, lastPg) : null;
+    if (r == null) { goToPara(firstParaIn(interim.paras, lastPg + 1)); return true; }
+    if ((interim.paras[r].s || '').length > lastLen + 3) {
+      // that paragraph carries on into the new pages: open where the unread part begins
+      goToPara(r);
+      const el = flow.querySelector('[data-i="' + r + '"]');
+      if (el) setPage(pageAtOffset(el, lastLen));
+    } else {
+      const nx = Math.min(r + 1, interim.paras.length - 1);
+      goToPara(nx);
+      // if the new text would start partway down a page you've already read, start it on a fresh page instead
+      const el = flow.querySelector('[data-i="' + nx + '"]'), pe = flow.querySelector('[data-i="' + r + '"]');
+      if (el && pe && pageOf(el) === pageOf(pe, true)) {
+        el.style.breakBefore = 'column';
+        state.pages = pageOf(flow.lastElementChild, true) + 1;
+        setPage(pageOf(el));
+      }
+    }
+    return true;
+  } finally { extending = false; }
 }
 function swapInFull(full, urls) {
   const m = state.book, id = m.id;
   let text = null, pg = null;
   if (state.mode === 'text') { const p = state.parsed.paras[topPara()]; if (p) { text = (p.s || '').slice(0, 80); pg = p.pg; } }
-  revokeImgs(); state.imgUrls = urls; state.preview = false;
+  if (state.imgUrls !== urls) { revokeImgs(); state.imgUrls = urls; }
+  state.preview = false;
   setParsed(full);
   if (relocateHL(id)) saveHL(id);
   delete m.pendText; delete m.pendPg;
@@ -128,7 +193,7 @@ function swapInFull(full, urls) {
   loadHL(id, true).then(() => { if (state.book && state.book.id === id) { if (relocateHL(id)) saveHL(id); rerenderKeepPage(); } });
   toast('Whole book ready');
 }
-function previewWait() { toast('Still preparing the rest of the book (' + (bgJob ? bgJob.pct : 99) + '%). One moment…'); }
+function previewWait() { toast('Still preparing the next pages (' + (bgJob ? bgJob.pct : 99) + '% of the book). One moment…'); }
 function closeBook() {
   flushSave();
   state.book = null; revokeImgs(); clearSel();
@@ -208,7 +273,9 @@ function topPara() {
 function nextText() {
   if (state.page < state.pages - 1) setPage(state.page + 1);
   else if (state.chunk < state.chunks.length - 1) { renderChunk(state.chunk + 1); setPage(0); }
-  else if (state.preview && state.parsed.paras.length && state.parsed.paras[state.parsed.paras.length - 1].pg < state.pdf.numPages) { previewWait(); return; }
+  else if (state.preview && state.parsed.paras.length && state.parsed.paras[state.parsed.paras.length - 1].pg < state.pdf.numPages) {
+    extendPreview().then(ok => { if (ok) savePos(); else previewWait(); }); return;
+  }
   else { toast('You’ve reached the end'); return; }
   savePos();
 }
@@ -275,7 +342,7 @@ function updateLabels() {
     left = 'Page ' + state.pageNum + ' of ' + state.pdf.numPages;
     const c = chapterFor(firstParaOnPage(state.pageNum)); chap = c ? c.title : '';
   }
-  if (state.preview) { left = 'Preparing the rest of the book… ' + (bgJob ? bgJob.pct : 0) + '%'; if (state.mode === 'text') chap = ''; }
+  if (state.preview) { left = 'Preparing the book… ' + (bgJob ? bgJob.pct : 0) + '%'; if (state.mode === 'text') chap = ''; }
   $('#chapLabel').textContent = chap;
   $('#leftLabel').textContent = left; $('#pctLabel').textContent = pctTxt;
   $('#barLeft').textContent = left; $('#barRight').textContent = pctTxt;

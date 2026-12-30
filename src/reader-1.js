@@ -2,7 +2,7 @@
 (() => {
 'use strict';
 const $ = s => document.querySelector(s);
-const PARSE_VER = 6;
+const PARSE_VER = 7;
 const FONTS = { literata: "'Literata', Georgia, serif", georgia: "Georgia, 'Times New Roman', serif", sans: "'Inter', system-ui, -apple-system, sans-serif" };
 
 // run the PDF engine on a background thread; if this browser refuses, fall back to running it on the page
@@ -299,15 +299,20 @@ async function cropImages(pg, rects, saveImg, startKey) {
   cv.width = cv.height = 0;
   return key;
 }
+// Preparing a book = reading each page (slow, one by one) + putting the book together (quick).
+function newExtraction(pdf) { return { pdf, pages: {}, imgs: {}, imgKey: 0, recovered: new Set(), done: 0 }; }
 async function parsePdf(pdf, bookId, onProg, saveImg, list) {
   const NP = pdf.numPages;
   if (!list) { list = []; for (let n = 1; n <= NP; n++) list.push(n); }
-  const N = list.length, pages = [], pageImgs = [];
-  let imgKey = 0;
-  const recovered = new Set();
-  for (let li0 = 0; li0 < N; li0++) {
-    const n = list[li0];
-    const pg = await pdf.getPage(n);
+  const ex = newExtraction(pdf);
+  for (let i = 0; i < list.length; i++) { await extractPage(ex, list[i], saveImg); onProg(i + 1, list.length); await new Promise(r => setTimeout(r, 0)); }
+  return assemble(ex, list);
+}
+async function extractPage(ex, n, saveImg) {
+  if (ex.pages[n]) return;
+  const recovered = ex.recovered; let imgKey = ex.imgKey;
+  {
+    const pg = await ex.pdf.getPage(n);
     let opList = null;
     try { opList = await pg.getOperatorList(); } catch (e) {}
     const tc = await pg.getTextContent();
@@ -349,6 +354,7 @@ async function parsePdf(pdf, bookId, onProg, saveImg, list) {
       if (sup) h = '<sup>' + h + '</sup>'; else { if (f.i && nc) h = '<i>' + h + '</i>'; if (f.b && nc) h = '<b>' + h + '</b>'; }
       if (sameLine) {
         const gap = x - cur.x1;
+        if (gap > size * 2.5) { cur.preGap = cur.s; cur.preGapH = cur.h; }   // remember text before a wide gap (contents lines)
         if (gap > size * 0.12 && !/\s$/.test(cur.s) && !/^\s/.test(txt)) { cur.s += ' '; cur.h += ' '; }
         cur.s += txt; cur.h += h; cur.x1 = Math.max(cur.x1, x + (it.width || 0));
         if (!sup && size > cur.size && nc > 1) cur.size = size;
@@ -360,6 +366,12 @@ async function parsePdf(pdf, bookId, onProg, saveImg, list) {
     }
     if (cur) lines.push(cur);
     lines.forEach(l => {
+      if (l.preGap != null) {
+        l.gapTail = l.s.slice(l.preGap.length).replace(/\s+/g, ' ').trim();
+        l.gapPre = l.preGap.replace(/\s+/g, ' ').trim();
+        l.gapPreH = l.preGapH.replace(/\s+/g, ' ').replace(/<\/b>(\s*)<b>/g, '$1').replace(/<\/i>(\s*)<i>/g, '$1').trim();
+        delete l.preGap; delete l.preGapH;
+      }
       l.s = l.s.replace(/\s+/g, ' ').trim();
       l.h = l.h.replace(/\s+/g, ' ').replace(/<\/b>(\s*)<b>/g, '$1').replace(/<\/i>(\s*)<i>/g, '$1').replace(/<\/b>(\s*)<b>/g, '$1').trim();
     });
@@ -381,11 +393,17 @@ async function parsePdf(pdf, bookId, onProg, saveImg, list) {
     }
     // drop text that sits inside a figure (labels, axis numbers) — it's in the picture already
     const inside = l => rects.some(r => { const cy = l.y + l.size * 0.35; return l.x0 >= r.x0 - 2 && l.x1 <= r.x1 + 2 && cy >= r.y0 && cy <= r.y1; });
-    pages.push(rects.length ? pl.filter(l => !inside(l)) : pl);
-    pageImgs.push(rects.sort((a, b) => (b.y0 + b.y1) - (a.y0 + a.y1)));
+    ex.pages[n] = rects.length ? pl.filter(l => !inside(l)) : pl;
+    ex.imgs[n] = rects.sort((a, b) => (b.y0 + b.y1) - (a.y0 + a.y1));
     pg.cleanup();
-    onProg(li0 + 1, N); await new Promise(r => setTimeout(r, 0));
   }
+  ex.imgKey = imgKey; ex.done++;
+}
+async function assemble(ex, list) {
+  const pdf = ex.pdf, NP = pdf.numPages, N = list.length, recovered = ex.recovered, imgKey = ex.imgKey;
+  // work on copies, so the same pages can be put together again later
+  const pages = list.map(n => (ex.pages[n] || []).map(l => Object.assign({}, l)));
+  const pageImgs = list.map(n => (ex.imgs[n] || []).map(r => Object.assign({}, r)));
 
   // repair text whose glyphs were mapped to the wrong characters (e.g. Word small caps exports):
   // try each constant shift back into A–Z / a–z and keep the one that reads most like English
@@ -434,6 +452,28 @@ async function parsePdf(pdf, bookId, onProg, saveImg, list) {
     }
     if (/(?:\.\s?){8,}/.test(l.s)) { l.s = l.s.replace(/(?:\.\s?){8,}/g, ' … '); l.h = l.h.replace(/(?:\.\s?){8,}/g, ' … '); }
   }));
+
+  // contents pages without dotted lines: title, a wide gap, then a page number at the right edge.
+  // Only on pages where at least 4 lines (and a good share of the page) look like that.
+  pages.forEach((ls, pi) => {
+    if (!ls.length || ls.some(l => l.toc != null)) return;
+    const maxX = Math.max(...ls.map(l => l.x1));
+    const isEntry = l => l.gapTail != null && /^([0-9]{1,4}|[ivxlcdm]{1,7})$/i.test(l.gapTail) && l.gapPre.length >= 2 &&
+      l.s.endsWith(l.gapTail) && l.x1 >= maxX - l.size * 2;
+    const entries = ls.filter(isEntry);
+    if (entries.length < 4 || entries.length < ls.length * 0.3) return;
+    const drop = new Set();
+    ls.forEach((l, i) => {
+      if (!isEntry(l)) return;
+      l.toc = l.gapTail; l.s = l.gapPre; l.h = l.gapPreH.replace(/<(b|i)>([^<]*)$/, '<$1>$2</$1>');
+      // a title that wrapped: the line just above (no page number, starting at or left of this one) belongs to it
+      const p = ls[i - 1];
+      if (p && !drop.has(p) && p.toc == null && !isEntry(p) && p.y - l.y > 0 && p.y - l.y < l.size * 1.6 && p.x0 <= l.x0 + 1 && p.x1 <= l.x1) {
+        l.s = p.s + ' ' + l.s; l.h = p.h + ' ' + l.h; l.x0 = p.x0; drop.add(p);
+      }
+    });
+    if (drop.size) pages[pi] = ls.filter(l => !drop.has(l));
+  });
 
   // strip running headers / footers / page numbers
   const norm = s => s.toLowerCase().replace(/\d+/g, '#').replace(/\s+/g, ' ').trim();
@@ -541,7 +581,8 @@ async function parsePdf(pdf, bookId, onProg, saveImg, list) {
 
   // table of contents from PDF outline, falling back to detected headings
   let toc = [];
-  try {
+  if (ex.outline) toc = ex.outline.map(t => Object.assign({}, t));
+  else try {
     const ol = await pdf.getOutline();
     if (ol && ol.length) {
       const walk = async (items, depth) => {
@@ -557,6 +598,7 @@ async function parsePdf(pdf, bookId, onProg, saveImg, list) {
       };
       await walk(ol, 0);
     }
+    ex.outline = toc.map(t => Object.assign({}, t));
   } catch (e) {}
   const firstParaOnPage = pg => { let lo = 0, hi = paras.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (paras[mid].pg < pg) lo = mid + 1; else hi = mid; } return Math.min(lo, Math.max(0, paras.length - 1)); };
   toc = toc.map(t => Object.assign(t, { para: firstParaOnPage(t.pg) }));
