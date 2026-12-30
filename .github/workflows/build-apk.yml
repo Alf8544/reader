@@ -47,7 +47,7 @@ jobs:
           sed -i "s/versionName \"1.0\"/versionName \"1.${{ github.run_number }}\"/" android/app/build.gradle
           grep -n "versionCode\|versionName" android/app/build.gradle
 
-      - name: Signing key (the same every build, so updates install without uninstalling)
+      - name: Signing key (the same every build, so updates install over each other)
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE }}
         run: |
@@ -55,15 +55,37 @@ jobs:
             echo "::error::The ANDROID_KEYSTORE secret is missing. Add it under Settings → Secrets and variables → Actions (see README), then run this build again."
             exit 1
           fi
-          mkdir -p ~/.android
-          echo "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/pocketreader.keystore"
+          cat >> android/app/build.gradle <<'GRADLE'
+
+          android {
+              signingConfigs {
+                  debug {
+                      storeFile file(System.getenv('PR_KEYSTORE'))
+                      storePassword 'android'
+                      keyAlias 'androiddebugkey'
+                      keyPassword 'android'
+                  }
+              }
+          }
+          GRADLE
 
       - name: Build APK
         working-directory: android
+        env:
+          PR_KEYSTORE: ${{ runner.temp }}/pocketreader.keystore
         run: ./gradlew assembleDebug --no-daemon
 
       - name: Collect APK
         run: cp android/app/build/outputs/apk/debug/app-debug.apk PocketReader.apk
+
+      - name: Check the app is signed with the Pocket Reader key
+        run: |
+          if ! keytool -printcert -jarfile PocketReader.apk | grep -q "D2:7F:0C:AE:D2:10:87:EB:54:A8:7A:4C:90:B3:52:CE:BD:E7:3F:9E:29:24:A3:CD:2F:D7:F3:A7:24:F1:BB:7B"; then
+            echo "::error::The app is not signed with the Pocket Reader key, so it would not install over the previous version."
+            keytool -printcert -jarfile PocketReader.apk
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -77,6 +99,6 @@ jobs:
           name: Pocket Reader 1.${{ github.run_number }}
           body: |
             Open this page on your Android phone and tap **PocketReader.apk** to download and install it.
-            Direct link to the newest version: https://github.com/${{ github.repository }}/releases/latest/download/PocketReader.apk
+            Direct link to the newest version: https://github.com/Alf8544/reader/releases/latest/download/PocketReader.apk
           files: PocketReader.apk
           make_latest: true
